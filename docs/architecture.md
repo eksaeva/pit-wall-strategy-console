@@ -16,7 +16,7 @@
 | D4 | §8 every applicable reason code, invalid candidates stay visible | Transparency, failure visibility | Validation returns data (ordered reason codes), never raises for bad input; UI shows invalid candidates with codes and no score. |
 | D5 | §1, §11 decision support only | Safety | No component writes to anything outside the local database; a decision record has no calculation side effect. |
 | D6 | §4 Python 3.12, FastAPI, SQLModel + SQLite, Jinja, pytest, ruff; §3 no auth, cloud, websockets | Local simplicity | One process, one SQLite file, server-rendered pages, minimal JavaScript, no external service at runtime. |
-| D7 | §10, Appendix A worked fixtures | Verifiability | The fixtures are loaded verbatim by tests; a drift test compares code constants with the Appendix A contract block. |
+| D7 | §10, Appendix A worked fixtures | Verifiability | The fixtures are loaded verbatim by tests; a drift test compares the app's contract data file with the Appendix A contract block. |
 
 ---
 
@@ -54,6 +54,7 @@ Dependencies point downward only. The domain imports nothing from the web, appli
 | Routes | `app/routes/` | HTTP boundary for Race Control and Strategy Lab. | Query across use cases or format domain results into new values. |
 | Templates | `app/templates/` | Render fields exactly as supplied. | Infer missing values, repair input, compute deltas or sort results. |
 | Seed data | `data/seed/race-config.json`, `data/seed/tyres.json` | Default training values from §5, as version-controlled synthetic data. | Contain secrets or real race data. |
+| Contract data | `data/contract/calculation-contract.json` | The Appendix A JSON block copied verbatim; loaded once at start-up and handed to the domain as plain data (AD-5). | Be edited by hand: it changes only when a new human-approved baseline version exists (§12). |
 
 ---
 
@@ -124,13 +125,13 @@ One SQLite file owned by the application process. Only `app/db.py` creates engin
 
 ## 5. Pure strategy-domain boundary
 
-**Module:** `app/domain/strategy.py`, with plain frozen data types in `app/domain/types.py` and the loaded contract in `app/domain/contract.py`.
+**Module:** `app/domain/strategy.py`, with plain frozen data types in `app/domain/types.py` and the typed contract structure in `app/domain/contract.py`. The domain receives the contract as plain data; the file read happens outside it (section 7).
 
 **Rules for the boundary**
 - Input and output are plain immutable data, never ORM objects.
 - No I/O, no clock, no randomness, no global state.
 - Unresolved references are passed in as "absent" (not as a guess), and the domain reports the matching `*_NOT_FOUND` code. This keeps every §8 code in one place, including the context codes that depend on what a lookup found.
-- `contract.py` holds the constants of Appendix A. A test parses the JSON block in `docs/spec.md` and fails if any constant differs.
+- `contract.py` defines the shape of the Appendix A contract and validates a parsed contract against it; it contains no hand-written copies of the fixed values. The values come from `data/contract/calculation-contract.json`, loaded outside the domain and passed in. A test parses the JSON block in `docs/spec.md` and fails if it differs from that data file in any value.
 
 **Public functions (names and responsibilities; signatures are finalised in Module 7+)**
 
@@ -203,6 +204,7 @@ What the outer layers do that could look like logic, and why it is not calculati
 
 - Database files are git-ignored. Seed JSON files in `data/seed/` are version-controlled.
 - Seed loading inserts the `aurora-v1`, `aurora-tyres-v1` and `aurora-events-v1` versions only if absent and never edits an existing version.
+- At start-up, `app/config.py` reads `data/contract/calculation-contract.json` once, validates it against the structure in `app/domain/contract.py`, and refuses to start if the file is missing or malformed. The same file is used in dev, test and prod.
 - No setting points at a network service; "prod" here means a local, non-debug run, because cloud runtime is out of scope (§3).
 - Linting: ruff, run locally and in checks that need no runner-backed required status.
 
@@ -226,7 +228,7 @@ Rules: validation never raises for bad input; the system never substitutes "late
 
 | Layer | Scope | Needs | Examples |
 |---|---|---|---|
-| **Unit** (`tests/unit/`) | `app/domain/` only | No FastAPI, no database, no templates, no browser | Appendix A fixtures A, B, C (totals and order); the 21 reason codes and their precedence; duplicate IDs; tie-breaks; rounding at the half boundary; determinism (same input twice, same output); drift test against the Appendix A block. |
+| **Unit** (`tests/unit/`) | `app/domain/` only | No FastAPI, no database, no templates, no browser | Appendix A fixtures A, B, C (totals and order); the 21 reason codes and their precedence; duplicate IDs; tie-breaks; rounding at the half boundary; determinism (same input twice, same output); drift test: `data/contract/calculation-contract.json` equals the Appendix A block in `docs/spec.md`; a missing or malformed contract file is rejected. |
 | **Integration** (`tests/integration/`) | Routes, services and SQLite together | `TestClient`, temporary database | Snapshot persists and reloads; exact-reference resolution and no fallback to latest; evaluation copies candidate references; recalculation adds a row; decision has no calculation effect; insert-only guarantee for immutable tables; templates show values without recomputing. |
 | **Browser** (`tests/browser/`) | A few end-to-end journeys in a real browser | Running local app, temporary database | Capture a snapshot, add candidates, evaluate, read the brief, record a decision. |
 
@@ -296,7 +298,7 @@ The first place the domain and persistence meet: `app/services/evaluation.py` lo
 | AD-2 | Persist every evaluation as an append-only record | Compute evaluations on demand from candidate and inputs, store nothing | **Rejected: compute on demand.** Trade-off: on-demand needs less storage and no write path, but it cannot satisfy "recalculation never silently overwrites the previous result" or prove what the strategist saw when deciding. Cost of the chosen option: more rows and an insert-only discipline to maintain. |
 | AD-3 | Candidate drafts stored as submitted, without database uniqueness on candidate ID | Enforce unique candidate IDs and validate input at the route | Chosen so that duplicate or malformed IDs remain visible as `CANDIDATE_ID_DUPLICATE` / `CANDIDATE_ID_INVALID` rather than vanishing as form errors. Trade-off: weaker database guarantees, compensated by domain validation and integration tests. |
 | AD-4 | Server-rendered Jinja pages with post-redirect-get and minimal JavaScript | Single-page front end over a JSON API | Chosen: matches §4 and the "no real-time updates" scope. Trade-off: fewer interactive niceties, but one rendering path and simpler testing. |
-| AD-5 | Constants mirrored in `contract.py` and guarded by a drift test | Read the contract from `docs/spec.md` at run time | Chosen to keep runtime independent of the docs folder. Trade-off: two copies, made safe by the drift test failing on any difference. |
+| AD-5 | **Overruled by the technical lead.** Copy the Appendix A JSON block verbatim into `data/contract/calculation-contract.json`, load it at start-up outside the domain, and guard it with a drift test against `docs/spec.md` | (a) Hand-written constants in `contract.py` (the original draft); (b) read `docs/spec.md` at run time | Chosen: data file. Against (a): the fixed values are data, not code, so there is no hand-typed copy to get wrong and a baseline version change replaces one file. Against (b): the app does not depend on the docs folder at run time. Trade-off: still two copies (data file and spec), kept honest by the drift test, and the app now depends on that file existing and being valid, so start-up refuses to run without it. The domain stays pure because it receives the contract as plain data and never reads the file. |
 
 ---
 
